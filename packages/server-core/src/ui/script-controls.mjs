@@ -1362,6 +1362,8 @@ document.getElementById('createMemberBtn').addEventListener('click', async () =>
   }
   const quotaPct = rawQuota === '' ? null : Number(rawQuota);
   const rawEmail = (document.getElementById('newMemberEmail')?.value || '').trim();
+  const freshJoinChk = document.getElementById('newMemberFreshJoin');
+  const freshJoin = Boolean(freshJoinChk && freshJoinChk.checked);
   await withBtnLoading(btn, async () => {
     try {
       const res = await adminReq('/api/admin/members', {
@@ -1372,11 +1374,13 @@ document.getElementById('createMemberBtn').addEventListener('click', async () =>
           color: document.getElementById('newMemberColor').value,
           quotaPct,
           ...(rawEmail ? { email: rawEmail } : {}),
+          ...(freshJoin ? { usageSince: 'now' } : {}),
         }),
       });
       document.getElementById('newMemberName').value = '';
       document.getElementById('newQuotaPct').value = '';
       if (document.getElementById('newMemberEmail')) document.getElementById('newMemberEmail').value = '';
+      if (freshJoinChk) freshJoinChk.checked = false;
       showInvite(res.inviteUri, res.member.name);
       showToast(lang === 'zh' ? '成员已创建，点击按钮即可复制接入命令' : 'Member created');
       await loadAdmin();

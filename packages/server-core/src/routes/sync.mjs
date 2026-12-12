@@ -28,6 +28,7 @@ import {
   UPSERT_MEMBER_DEVICE_SQL,
   UPSERT_ODOMETER_SQL,
   UPSERT_SUBSCRIPTION_QUOTA_SQL,
+  usageSinceFloorHour,
 } from '../http-utils.mjs';
 import {
   compareSemverStr,
@@ -304,6 +305,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
 
     const maxAllowedTs = now + 24 * 60 * 60 * 1000;
     const minAllowedTs = now - MAX_BUCKET_AGE_MS;
+    // Usage before the member's attribution start (e.g. personal history uploaded on first join) is
+    // acknowledged so clients drop it from their retry journal, but never stored or counted (#16).
+    const usageSinceHour = usageSinceFloorHour(member.usage_since);
+    const preUsageSinceIndexes = [];
     const normalizedBuckets = [];
     const unknownModelsSeen = new Set();
     const rateCheckOpts = {
@@ -319,6 +324,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const hourMs = Math.floor(Number(b.hourMs));
       if (!Number.isFinite(hourMs) || hourMs < minAllowedTs || hourMs > maxAllowedTs) continue;
       const normalizedHour = Math.floor(hourMs / 3_600_000) * 3_600_000;
+      if (usageSinceHour !== null && normalizedHour < usageSinceHour) {
+        preUsageSinceIndexes.push(index);
+        continue;
+      }
       const source = normalizeUsageSource(b.source);
       if (expectedEmailHash && (accountStatus !== 'verified' || reportedAccountStatus === 'unbound') && isHostedUsageSource(source)) continue;
       let model = normalizeModelName(b.model).replace(/[\x00-\x1f\x7f]/g, '').trim() || 'Unknown';
@@ -778,7 +787,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
 
     const usageThroughAt = unverifiedHostedTotals
       ? null
-      : acceptedCoverage(body, { accountStatus, count: normalizedBuckets.length, blocked: blockingRollbackCount, now });
+      : acceptedCoverage(body, { accountStatus, count: normalizedBuckets.length + preUsageSinceIndexes.length, blocked: blockingRollbackCount, now });
     if (usageThroughAt !== null) {
       writeStmts.push({
         sql: `INSERT INTO device_sync_coverage (member_id, device_id, through_at) VALUES (?, ?, ?)
@@ -911,7 +920,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
 
     const prevMasterQuota = masterQuotaUpdated ? await loadMasterSubscriptionQuota(db, now) : null;
     await runBatchedWrites(db, writeStmts);
-    const accepted = normalizedBuckets.length;
+    const accepted = normalizedBuckets.length + preUsageSinceIndexes.length;
 
     if (!masterQuotaUpdated && accountStatus !== 'mismatch' && increasedPools.size > 0) {
       await invalidateOverlappingSoloSamples(db, {
@@ -1147,7 +1156,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     return jsonRes({
       ok: true,
       acceptedBuckets: accepted,
-      ...(accepted > 0 && accepted < buckets.length ? { acceptedBucketIndexes: normalizedBuckets.map((b) => b.index) } : {}),
+      ...(accepted > 0 && accepted < buckets.length
+        ? { acceptedBucketIndexes: [...normalizedBuckets.map((b) => b.index), ...preUsageSinceIndexes].sort((a, b) => a - b) }
+        : {}),
+      ...(preUsageSinceIndexes.length ? { skippedBeforeUsageSince: preUsageSinceIndexes.length } : {}),
       pausedByAccountMismatch: accountStatus === 'mismatch',
       masterQuotaUpdated,
       masterSubscriptionQuota: todayBoard.masterSubscriptionQuota,

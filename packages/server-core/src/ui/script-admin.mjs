@@ -15,6 +15,14 @@ async function adminReq(path, opts = {}) {
   return json;
 }
 
+// epoch ms <-> <input type="datetime-local"> value in the admin's local time zone.
+function toLocalDateTimeInput(ms) {
+  if (!ms || !Number.isFinite(Number(ms))) return '';
+  const d = new Date(Number(ms));
+  const p2 = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + 'T' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+}
+
 function showInvite(uri, name) {
   latestInviteUri = uri;
   const cliOneLiner = 'npm i -g agy-family && agy-family join "' + uri + '"';
@@ -253,6 +261,7 @@ async function loadAdmin() {
         : '';
       const adminEmail = m.email_address || m.email_hint || '';
       const emailInfo = adminEmail ? ' · ' + adminEmail : '';
+      const usageSinceInfo = m.usage_since ? ' · ' + t('usageSinceTag') + ' ' + fmtResetTimeShort(m.usage_since, true) : '';
       const cliVer = m.last_client_version ? String(m.last_client_version) : '';
       const verTag = cliVer
         ? ' ' + renderClientVersionTag(m.last_client_kind, cliVer, adminServerVersion)
@@ -326,7 +335,7 @@ async function loadAdmin() {
               multiDevTag +
               (paused ? '<span class="ntag ntag-warn">' + esc(t('pausedTag')) + '</span>' : '') +
             '</div>' +
-            '<div class="member-admin-meta mono">' + esc(fmtAgo(m.last_seen_at)) + (qHint ? ' · ' + esc(qHint) : '') + esc(emailInfo) + (curLockReason ? ' · ' + esc(curLockReason) : '') + '</div>' +
+            '<div class="member-admin-meta mono">' + esc(fmtAgo(m.last_seen_at)) + (qHint ? ' · ' + esc(qHint) : '') + esc(emailInfo) + esc(usageSinceInfo) + (curLockReason ? ' · ' + esc(curLockReason) : '') + '</div>' +
           '</div>' +
           '<div class="member-admin-actions">' +
             lockActionBtn +
@@ -359,6 +368,11 @@ async function loadAdmin() {
             '<div class="field"><label>' + esc(t('lockReasonLbl')) + '</label><input data-f="lockReason" maxlength="160" placeholder="' + esc(lang === 'zh' ? '如：本周已超额，周日重置后恢复' : 'e.g. Over weekly share until Sunday reset') + '" value="' + esc(curLockReason) + '" /></div>' +
           '</div>' +
           '<div class="field"><label>' + esc(t('emailLbl')) + '</label><input data-f="email" class="mono" autocomplete="off" placeholder="' + esc(editEmailPh) + '" value="" /></div>' +
+          '<div class="field"><label>' + esc(t('usageSinceLbl')) + '</label>' +
+            '<input data-f="usageSince" type="datetime-local" class="mono" value="' + esc(toLocalDateTimeInput(m.usage_since)) + '" data-orig="' + esc(toLocalDateTimeInput(m.usage_since)) + '" />' +
+            '<div class="quota-live-hint mono">' + esc(t('usageSinceHint')) + '</div>' +
+          '</div>' +
+          '<label class="quota-unlock-check usage-since-opt"><input type="checkbox" data-f="purgeBeforeUsageSince" /><span>' + esc(t('purgeBeforeSinceLbl')) + '</span></label>' +
           '<div style="display:flex;gap:6px;align-items:center">' +
             '<button class="btn btn-sm btn-primary" data-act="save-edit" data-id="' + esc(m.id) + '">' + esc(t('saveMember')) + '</button>' +
             '<button class="btn btn-sm" data-act="cancel-edit" data-id="' + esc(m.id) + '">' + esc(t('cancel')) + '</button>' +
@@ -1549,6 +1563,32 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       ...(clearingManualLock ? { lockUntil: null } : {}),
     };
     if (emailInput !== '') patchBody.email = emailInput;
+    const sinceInput = form.querySelector('input[data-f="usageSince"]');
+    const rawSince = sinceInput ? sinceInput.value.trim() : '';
+    if (sinceInput && rawSince !== (sinceInput.getAttribute('data-orig') || '')) {
+      const sinceMs = rawSince ? new Date(rawSince).getTime() : null;
+      if (rawSince && !Number.isFinite(sinceMs)) {
+        if (errSpan) errSpan.textContent = lang === 'zh' ? '用量计入起点格式无效' : 'Invalid usage start time';
+        return;
+      }
+      patchBody.usageSince = sinceMs;
+    }
+    const purgeChk = form.querySelector('input[data-f="purgeBeforeUsageSince"]');
+    if (purgeChk && purgeChk.checked) {
+      if (!rawSince) {
+        if (errSpan) errSpan.textContent = lang === 'zh' ? '请先设置用量计入起点' : 'Set a usage start time first';
+        return;
+      }
+      const okPurge = await showConfirmDialog({
+        title: lang === 'zh' ? '删除起点之前的用量' : 'Delete usage before start time',
+        message: lang === 'zh'
+          ? '将永久删除该成员在 ' + rawSince.replace('T', ' ') + ' 所在整点之前已上报的全部用量记录，无法恢复。确认继续？'
+          : 'Permanently delete all usage this member reported before the hour of ' + rawSince.replace('T', ' ') + '? This cannot be undone.',
+        confirmText: lang === 'zh' ? '确认删除' : 'Delete',
+      });
+      if (!okPurge) return;
+      patchBody.purgeBeforeUsageSince = true;
+    }
     await withBtnLoading(btn, async () => {
       try {
         await adminReq('/api/admin/members/' + encodeURIComponent(id), {

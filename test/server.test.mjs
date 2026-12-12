@@ -5603,3 +5603,108 @@ test('three-state member presence separates real-time online (15m) from idle and
   assert.ok(html.includes("idle: '闲置'"));
   assert.ok(html.includes("idle: 'Idle'"));
 });
+
+test('member usage_since (#16): pre-join buckets are acknowledged but never stored, admin can set/clear/purge, legacy members unaffected', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+
+  const HOUR = 3_600_000;
+  let now = Date.UTC(2026, 11, 12, 10, 30, 0);
+  const app = createApp({ db, adminKey: 'since-key', nowFn: () => now });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://since.example.com${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const adminHeaders = { 'X-Admin-Key': 'since-key' };
+  const bucket = (hourMs, inputTokens = 100_000) => ({
+    hourMs, source: 'cli', model: 'Gemini 4 Neon', inputTokens, outputTokens: 10_000, cacheReadTokens: 0, steps: 3,
+  });
+  const sync = (token, buckets, extra = {}) =>
+    req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: {
+        deviceId: 'dev_since', client: { kind: 'cli', version: '0.7.4' }, lookbackDays: 31, syncedAt: now, usageThroughAt: now,
+        odometer: { dbFiles: 1, allTimeSteps: 30, allTimeTokens: 1_000_000 }, buckets, ...extra,
+      },
+    }).then((r) => r.json());
+  const storedHours = async (memberId) =>
+    (await db.all('SELECT bucket_hour_ms FROM usage_buckets WHERE member_id = ? ORDER BY bucket_hour_ms', [memberId])).map((r) => r.bucket_hour_ms);
+
+  const joinHour = Math.floor(now / HOUR) * HOUR;
+  const twoDaysAgo = joinHour - 48 * HOUR;
+
+  // 1. Schema: fresh databases expose the new column (ALTER migration is idempotent on re-run)
+  await ensureSchema(db);
+  const cols = (await db.all('PRAGMA table_info(members)')).map((c) => c.name);
+  assert.ok(cols.includes('usage_since'));
+
+  // 2. Create: `usageSince: 'now'` pins the attribution start; invalid/future values are rejected
+  assert.equal((await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bad', usageSince: now + 3 * HOUR } })).status, 400);
+  assert.equal((await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bad', usageSince: 'yesterday' } })).status, 400);
+  const fresh = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Fresh', usageSince: 'now' } })).json();
+  assert.equal(fresh.member.usageSince, now);
+  const legacy = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Legacy' } })).json();
+  assert.equal(legacy.member.usageSince, null);
+
+  // 3. First sync uploads 31-day history: pre-join bucket is ACKed (so the client journal drains) but not stored;
+  //    the join hour itself still counts, and full coverage is granted.
+  const first = await sync(fresh.token, [bucket(twoDaysAgo), bucket(joinHour)]);
+  assert.equal(first.ok, true);
+  assert.equal(first.acceptedBuckets, 2);
+  assert.equal(first.acceptedBucketIndexes, undefined);
+  assert.equal(first.skippedBeforeUsageSince, 1);
+  assert.equal(first.usageThroughAt, now);
+  assert.deepEqual(await storedHours(fresh.member.id), [joinHour]);
+
+  // 4. Mixed ACK: indexes include skipped pre-join buckets (sorted) but not genuinely rejected ones
+  const mixed = await sync(fresh.token, [bucket(joinHour + 100 * HOUR), bucket(twoDaysAgo - HOUR), bucket(joinHour)]);
+  assert.equal(mixed.acceptedBuckets, 2);
+  assert.deepEqual(mixed.acceptedBucketIndexes, [1, 2]);
+  assert.equal(mixed.usageThroughAt, null);
+
+  // 5. Legacy member without usage_since keeps full history (backward compatible)
+  await sync(legacy.token, [bucket(twoDaysAgo), bucket(joinHour)]);
+  assert.deepEqual(await storedHours(legacy.member.id), [twoDaysAgo, joinHour]);
+
+  // 6. PATCH validation
+  assert.equal((await req(`/api/admin/members/${legacy.member.id}`, { method: 'PATCH', headers: adminHeaders, body: { usageSince: now + 3 * HOUR } })).status, 400);
+  assert.equal((await req(`/api/admin/members/${legacy.member.id}`, { method: 'PATCH', headers: adminHeaders, body: { purgeBeforeUsageSince: true } })).status, 400);
+
+  // 7. Setting a start without purge keeps stored history; with purge it removes only earlier buckets
+  const setOnly = await (await req(`/api/admin/members/${legacy.member.id}`, { method: 'PATCH', headers: adminHeaders, body: { usageSince: joinHour + 5 * 60_000 } })).json();
+  assert.equal(setOnly.usageSince, joinHour + 5 * 60_000);
+  assert.equal(setOnly.purgedBeforeUsageSince, false);
+  assert.deepEqual(await storedHours(legacy.member.id), [twoDaysAgo, joinHour]);
+  const purged = await (await req(`/api/admin/members/${legacy.member.id}`, { method: 'PATCH', headers: adminHeaders, body: { purgeBeforeUsageSince: true } })).json();
+  assert.equal(purged.purgedBeforeUsageSince, true);
+  assert.deepEqual(await storedHours(legacy.member.id), [joinHour]);
+
+  // 8. Client re-sending the purged history must not raise rollback / integrity noise
+  const resend = await sync(legacy.token, [bucket(twoDaysAgo, 50_000), bucket(joinHour)]);
+  assert.equal(resend.acceptedBuckets, 2);
+  assert.equal(resend.integrityBlocked, 0);
+  const rollbacks = await db.all("SELECT id FROM integrity_events WHERE kind = 'bucket.rollback'");
+  assert.equal(rollbacks.length, 0);
+
+  // 9. Overview exposes the value; clearing it (null) restores full-history ingestion
+  const overview = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
+  assert.equal(overview.members.find((m) => m.id === fresh.member.id).usage_since, now);
+  await req(`/api/admin/members/${legacy.member.id}`, { method: 'PATCH', headers: adminHeaders, body: { usageSince: null } });
+  await sync(legacy.token, [bucket(twoDaysAgo)]);
+  assert.deepEqual(await storedHours(legacy.member.id), [twoDaysAgo, joinHour]);
+
+  // 10. Admin UI wiring
+  const html = renderDashboardHtml();
+  assert.ok(html.includes('id="newMemberFreshJoin"'));
+  assert.ok(html.includes('data-f="purgeBeforeUsageSince"'));
+  assert.ok(html.includes("usageSince: 'now'"));
+  assert.ok(html.includes('function toLocalDateTimeInput('));
+  const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(scriptMatches.length >= 1);
+  for (const m of scriptMatches) new vm.Script(m[1]);
+});

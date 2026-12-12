@@ -1734,6 +1734,10 @@ export const STYLES_MODALS = `  /* Expanded Row 3-Col Sub-Pane */
     accent-color: var(--primary);
     cursor: pointer;
   }
+  .quota-unlock-check.usage-since-opt {
+    background: var(--canvas-soft);
+    border-color: var(--hairline);
+  }
   @media (max-width: 520px) {
     .quota-batch-row {
       grid-template-columns: minmax(0, 1fr) auto;

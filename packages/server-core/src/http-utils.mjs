@@ -181,6 +181,31 @@ export function parseQuotaPctInput(val) {
   return Math.max(0.1, Math.min(100, Math.round(n * 10) / 10));
 }
 
+const USAGE_SINCE_MIN_MS = Date.UTC(2020, 0, 1);
+const USAGE_SINCE_FUTURE_TOLERANCE_MS = 5 * 60_000;
+
+// Per-member usage attribution start (#16). `undefined` = unchanged, `null`/'' = count all history,
+// 'now' = server time, otherwise an epoch-ms timestamp that must not lie in the future.
+export function parseUsageSinceInput(raw, now) {
+  if (raw === undefined) return { provided: false, value: undefined, error: '' };
+  if (raw === null || (typeof raw === 'string' && raw.trim() === '')) return { provided: true, value: null, error: '' };
+  if (raw === 'now') return { provided: true, value: now, error: '' };
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < USAGE_SINCE_MIN_MS) {
+    return { provided: true, value: null, error: '用量计入起点必须是有效的时间。' };
+  }
+  if (n > now + USAGE_SINCE_FUTURE_TOLERANCE_MS) {
+    return { provided: true, value: null, error: '用量计入起点不能晚于当前时间。' };
+  }
+  return { provided: true, value: n, error: '' };
+}
+
+// Buckets are hourly, so the hour containing `usage_since` is still counted (never drops post-join usage).
+export function usageSinceFloorHour(usageSince) {
+  const n = Number(usageSince);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n / 3_600_000) * 3_600_000 : null;
+}
+
 export function maskEmailHintServer(cleanEmail) {
   const at = cleanEmail.indexOf('@');
   if (at <= 0) return '';

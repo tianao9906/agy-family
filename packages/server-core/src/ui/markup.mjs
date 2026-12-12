@@ -332,6 +332,10 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
             <label data-i18n="emailLbl">家庭组 Google 邮箱（选填 · 默认在看板展示，可在规则中开启脱敏遮挡；切其他号自动免计）</label>
             <input id="newMemberEmail" class="mono" type="email" autocomplete="off" placeholder="如：alice@gmail.com（留空则不校验账号，服务端绝不存明文）" />
           </div>
+          <label class="quota-unlock-check usage-since-opt">
+            <input type="checkbox" id="newMemberFreshJoin" />
+            <span data-i18n="freshJoinLbl">新加入家庭组：只统计从现在开始的用量（不计入首次同步补传的个人历史）</span>
+          </label>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <button class="btn btn-primary" id="createMemberBtn" data-i18n="genInvite">创建成员并生成邀请码</button>
             <span id="quotaAllocHint" class="mono" style="font-size:11.5px;color:var(--muted)"></span>

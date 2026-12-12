@@ -13,6 +13,7 @@ import {
   normalizeMinClientVersionSetting,
   parseMemberEmailInput,
   parseQuotaPctInput,
+  parseUsageSinceInput,
   readJsonBody,
   RECENT_CLIENT_VERSIONS,
   resolveEffectiveMinClientVersion,
@@ -20,6 +21,7 @@ import {
   safeDecodeURIComponent,
   SERVER_VERSION,
   UPSERT_SUBSCRIPTION_QUOTA_SQL,
+  usageSinceFloorHour,
 } from '../http-utils.mjs';
 import {
   compareSemverStr,
@@ -104,7 +106,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   if (request.method === 'GET' && path === '/api/admin/overview') {
     const settings = await loadSettings(db, envDefaults);
     const membersRows = await db.all(
-      "SELECT id, name, role, color, quota_pct, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
+      "SELECT id, name, role, color, quota_pct, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at, usage_since FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
     );
     const resolvedQuotas = resolveFamilyQuotas((membersRows || []).filter((m) => m.active));
     const overviewBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
@@ -276,6 +278,9 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const dailyCap = body.dailyCapUsd === null || body.dailyCapUsd === undefined ? null : Math.max(0, Number(body.dailyCapUsd));
     const weeklyCap = body.weeklyCapUsd === null || body.weeklyCapUsd === undefined ? null : Math.max(0, Number(body.weeklyCapUsd));
     const cycleCap = body.cycleCapUsd === null || body.cycleCapUsd === undefined ? null : Math.max(0, Number(body.cycleCapUsd));
+    const usageSinceParsed = parseUsageSinceInput(body.usageSince, now);
+    if (usageSinceParsed.error) return adminJsonRes({ error: usageSinceParsed.error }, 400);
+    const usageSince = usageSinceParsed.provided ? usageSinceParsed.value : null;
 
     const id = randomId('mem');
     const token = randomToken('agf');
@@ -290,8 +295,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       });
     }
     stmts.push({
-      sql: `INSERT INTO members (id, name, role, color, token_hash, expected_email_hash, email_hint, email_address, last_account_status, quota_pct, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      sql: `INSERT INTO members (id, name, role, color, token_hash, expected_email_hash, email_hint, email_address, last_account_status, quota_pct, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       params: [
         id,
         name,
@@ -307,6 +312,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         weeklyCap,
         cycleCap,
         now,
+        usageSince,
       ],
     });
     await runBatchedWrites(db, stmts);
@@ -337,6 +343,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           dailyCapUsd: dailyCap,
           weeklyCapUsd: weeklyCap,
           cycleCapUsd: cycleCap,
+          usageSince,
         },
         token,
         inviteUri,
@@ -456,6 +463,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       const nextWeekly = body.weeklyCapUsd === undefined ? existing.weekly_cap_usd : body.weeklyCapUsd === null ? null : Math.max(0, Number(body.weeklyCapUsd));
       const nextCycle = body.cycleCapUsd === undefined ? existing.cycle_cap_usd : body.cycleCapUsd === null ? null : Math.max(0, Number(body.cycleCapUsd));
       const nextActive = body.active === undefined ? existing.active : body.active ? 1 : 0;
+      const usageSinceParsed = parseUsageSinceInput(body.usageSince, now);
+      if (usageSinceParsed.error) return adminJsonRes({ error: usageSinceParsed.error }, 400);
+      const nextUsageSince = usageSinceParsed.provided ? usageSinceParsed.value : (existing.usage_since ?? null);
+      const purgeFloor = body.purgeBeforeUsageSince === true ? usageSinceFloorHour(nextUsageSince) : null;
+      if (body.purgeBeforeUsageSince === true && purgeFloor === null) {
+        return adminJsonRes({ error: '请先设置用量计入起点，再清理起点之前的用量。' }, 400);
+      }
 
       const quotaOrActivationChanging = quotaParsed.provided || (Boolean(nextActive) && !existing.active);
       if (quotaOrActivationChanging && nextActive && nextQuotaPct !== null && nextQuotaPct !== undefined) {
@@ -547,7 +561,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         });
       }
       stmts.push({
-        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_reason = ?, lock_until = ?, locked_at = ? WHERE id = ?',
+        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_reason = ?, lock_until = ?, locked_at = ?, usage_since = ? WHERE id = ?',
         params: [
           nextName,
           nextRole,
@@ -565,9 +579,13 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           nextLockReason,
           nextLockUntil,
           nextLockedAt,
+          nextUsageSince,
           id,
         ],
       });
+      if (purgeFloor !== null) {
+        stmts.push({ sql: 'DELETE FROM usage_buckets WHERE member_id = ? AND bucket_hour_ms < ?', params: [id, purgeFloor] });
+      }
       if (nextExpectedHash !== (existing.expected_email_hash || null)) {
         stmts.push({ sql: 'DELETE FROM device_odometers WHERE member_id = ?', params: [id] });
         stmts.push({ sql: 'DELETE FROM device_sync_coverage WHERE member_id = ?', params: [id] });
@@ -593,6 +611,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         lockReason: nextLockReason,
         lockUntil: nextLockUntil,
         lockedAt: nextLockedAt,
+        usageSince: nextUsageSince,
+        purgedBeforeUsageSince: purgeFloor !== null,
       });
     }
 
